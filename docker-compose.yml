@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: validation
+      POSTGRES_USER: validation
+      POSTGRES_PASSWORD: validation
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U validation -d validation"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  wiremock:
+    image: wiremock/wiremock:3.9.1
+    ports:
+      - "9090:8080"
+    volumes:
+      - ./wiremock:/home/wiremock

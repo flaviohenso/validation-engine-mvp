@@ -1,0 +1,18 @@
+{
+  "priority": 10,
+  "request": {
+    "method": "GET",
+    "urlPathPattern": "/merchants/.+/products/.+/enrollment"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "merchantId": "ANY",
+      "productCode": "ANY",
+      "enrolledForPricing": true
+    }
+  }
+}
