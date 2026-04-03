@@ -2,6 +2,166 @@
 
 MVP do motor de validação dinâmica (Java 21, Spring Boot 3, PostgreSQL): regras persistidas, cinco executores de exemplo (três locais + dois HTTP para mock da bandeira) e APIs de validação e administração.
 
+## Fluxo do engine (arquitetura e abstrações)
+
+Esta seção descreve **como o pedido de validação percorre o código**, quais **abstrações** existem e **como uma linha no banco vira execução Java**.
+
+### Visão em alto nível
+
+1. O cliente chama `POST /api/v1/validate` com `flag`, `operation` e `payload` (JSON genérico).
+2. O **`ValidationController`** delega ao **`ValidationService`**.
+3. O serviço localiza no PostgreSQL o **`RuleSet`** ativo para aquele par (`flag`, `operation`), já carregado com a lista ordenada de **`RuleSetItem`** e, para cada item, a **`RuleDefinition`** correspondente.
+4. Para cada definição, o serviço obtém um **`RuleExecutor`** pela chave `executor_key` (via **`RuleExecutorRegistry`**) e chama **`execute(rule, ctx)`**.
+5. Cada executor devolve zero ou mais **`Violation`**; o serviço **acumula todas** (não interrompe na primeira falha) e monta a resposta com `traceId`, `valid` e `violations`.
+
+```mermaid
+flowchart LR
+  API[ValidationController]
+  VS[ValidationService]
+  RS[RuleSetRepository]
+  REG[RuleExecutorRegistry]
+  EX[RuleExecutor implementações]
+  API --> VS
+  VS --> RS
+  VS --> REG
+  REG --> EX
+```
+
+---
+
+### Persistência: tabelas ↔ objetos JPA
+
+| Conceito de negócio | Tabela | Entidade JPA | Papel |
+|---------------------|--------|--------------|--------|
+| Definição de uma regra (catálogo) | `rule_definitions` | **`RuleDefinition`** | Uma linha = uma regra reutilizável: código estável, tipo, **qual executor** roda, **parâmetros JSON**, mensagem ao usuário. |
+| Pacote aplicável a um contexto | `rule_sets` | **`RuleSet`** | Agrupa regras para um `flag` + `operation`, com `published_at` e `active`. O motor escolhe o pacote **ativo mais recentemente publicado**. |
+| Ordem das regras dentro do pacote | `rule_set_items` | **`RuleSetItem`** | Liga um `RuleSet` a uma `RuleDefinition` com **`sort_order`** (ordem de execução). |
+
+O Hibernate/JPA **mapeia colunas → campos**. O campo `params` usa **`JSONB`** no PostgreSQL e é mapeado para **`JsonNode`** (`@JdbcTypeCode(SqlTypes.JSON)`), ou seja: **o JSON da linha vira árvore Jackson em memória** sem um DTO fixo por regra.
+
+O enum **`RuleType`** (`LOCAL` / `EXTERNAL`) classifica a regra semanticamente; **o dispatch não depende dele** — quem decide o comportamento é sempre o par **`executor_key` + `params`**.
+
+---
+
+### Mapeamento “regra no banco” → objeto em memória
+
+1. **Flyway** cria o schema e pode popular dados (`V2__seed_mvp.sql`).
+2. Em tempo de execução, o **`RuleSetRepository`** carrega um **`RuleSet`** com **`items`** e, em cada **`RuleSetItem`**, a **`RuleDefinition`** (fetch/`EntityGraph` conforme o repositório).
+3. Cada **`RuleDefinition`** no heap contém:
+   - **`code`**: identificador de negócio da regra (ex.: `RULE_FEE1_REQUIRED`), usado nas **`Violation`**.
+   - **`executorKey`**: string que **nomeia o algoritmo** (ex.: `required`, `numeric_range`). Deve coincidir com **`RuleExecutor#key()`** de exatamente um bean Spring.
+   - **`params`**: **`JsonNode`** — configuração **específica da instância** (qual campo validar, min/max, nomes de campos para API externa, etc.). Cada implementação de **`RuleExecutor`** **lê as chaves que espera** dentro desse JSON (ex.: `params.path("field").asText()`).
+   - **`message`**: texto padrão quando a regra falha (copiado para **`Violation`** na maioria dos executores).
+
+Ou seja: **não existe “um objeto Java por linha de regra”** no sentido de classes geradas; existe **uma única entidade `RuleDefinition`** e **várias classes `RuleExecutor`**, escolhidas por **`executor_key`**.
+
+---
+
+### Contrato de execução: `RuleExecutor`
+
+```text
+interface RuleExecutor {
+    String key();   // deve ser único entre os beans @Component
+    List<Violation> execute(RuleDefinition rule, ExecutionContext ctx);
+}
+```
+
+- **`key()`**: liga a definição no banco ao código. O **`RuleExecutorRegistry`** injeta **todos** os `RuleExecutor` do contexto Spring e monta um **`Map<String, RuleExecutor>`** de `key()` → instância.
+- **`execute(...)`**: recebe a **mesma** `RuleDefinition` (com `params` e `message`) e um **`ExecutionContext`** compartilhado entre todas as regras do pacote.
+
+Se `executor_key` no banco **não** existir no mapa, o registry lança **`IllegalStateException`** (erro de configuração / deploy).
+
+---
+
+### Contexto compartilhado: `ExecutionContext`
+
+Record imutável passado a todos os executores:
+
+- **`payload`**: `JsonNode` — o JSON enviado pelo cliente em `validate.payload` (campos lidos por nome).
+- **`traceId`**: UUID da requisição (correlação em logs e resposta).
+- **`bandeiraClient`**: **`BandeiraClient`** — encapsula HTTP para a API da bandeira; só executores “externos” precisam dele.
+
+Assim, regras locais e remotas **não precisam** de assinaturas diferentes: todas obedecem ao mesmo contrato.
+
+---
+
+### Resultado de uma regra: `Violation`
+
+Record **`Violation(ruleCode, message)`**:
+
+- **`ruleCode`**: normalmente o **`RuleDefinition.getCode()`** (código de negócio da regra).
+- **`message`**: em geral a mensagem da definição; em falhas de integração pode incluir sufixo com detalhe técnico.
+
+O serviço agrega **`List<Violation>`** até o fim do pacote e define **`valid = violations.isEmpty()`**.
+
+---
+
+### Onde a orquestração acontece: `ValidationService`
+
+Responsabilidades:
+
+1. Gerar **`traceId`**.
+2. **`findFirstByFlagAndOperationAndActiveTrueOrderByPublishedAtDesc`** — resolve **um** pacote ativo (o mais novo).
+3. Construir **`ExecutionContext`** uma vez.
+4. Iterar **`ruleSet.getItems()`** na ordem JPA (`sort_order`).
+5. Para cada item: `executorRegistry.get(def.getExecutorKey()).execute(def, ctx)` e **`addAll`** nas violações.
+6. Log e retorno de **`ValidationResult`**.
+
+Trecho conceitual do fluxo (sem colar o arquivo inteiro):
+
+```text
+para cada RuleSetItem ordenado:
+    RuleDefinition def = item.getRuleDefinition()
+    RuleExecutor ex = registry.get(def.getExecutorKey())
+    violations += ex.execute(def, ctx)
+```
+
+---
+
+### Executores concretos e uso de `params`
+
+Cada linha abaixo é um **`@Component`** que implementa **`RuleExecutor`**. O **`executor_key`** na tabela deve ser **igual** a **`key()`**.
+
+| `executor_key` | Classe | O que lê em `params` | O que faz |
+|----------------|--------|----------------------|-----------|
+| `required` | `RequiredExecutor` | `field` — nome do campo no `payload` | Falha se o campo for ausente, `null` ou string em branco. |
+| `numeric_range` | `NumericRangeExecutor` | `field`, `min`, `max` | Falha se não for número ou estiver fora do intervalo. |
+| `conditional_installment` | `ConditionalInstallmentExecutor` | `productCodeField`, `installmentField`, `fee2Field`, `installmentProductSuffix` | Se produto termina com o sufixo **ou** `installmentCount` veio preenchido, exige parcelas ≥ 2 e `fee2` presente. |
+| `http_merchant_active` | `HttpMerchantActiveExecutor` | `merchantIdField` | Lê o merchant no payload, chama **`BandeiraClient.getMerchantStatus`**, falha se inativo ou erro de integração. |
+| `http_product_enrolled` | `HttpProductEnrolledExecutor` | `merchantIdField`, `productCodeField` | Chama **`getProductEnrollment`**, falha se não matriculado ou erro de integração. |
+
+**Nova combinação de regra sem deploy:** só é possível enquanto **`executor_key`** já existir e **`params`** forem compatíveis com o que o executor lê. **Novo tipo de validação** (novo algoritmo) exige **nova classe `RuleExecutor`** + novo bean registrado pelo Spring (e migração ou insert com o novo `executor_key`).
+
+---
+
+### Integração externa: `BandeiraClient` e `RestClient`
+
+- Configuração em **`application.yml`** (`bandeira.base-url`, timeouts).
+- **`AppConfig`** expõe um **`RestClient`** nomeado **`bandeiraRestClient`** apontando para essa base URL.
+- **`BandeiraClient`** usa esse cliente para `GET /merchants/{id}/status` e `GET /merchants/{id}/products/{code}/enrollment`.
+- Erros HTTP/rede viram **`BandeiraIntegrationException`**; os executores HTTP capturam e transformam em **`Violation`** com mensagem da regra + detalhe.
+
+---
+
+### API HTTP (entrada do fluxo)
+
+- **`ValidationController`**: valida o body com Bean Validation (`@Valid` em **`ValidateRequest`**) e chama **`ValidationService.validate`**.
+- **`GlobalExceptionHandler`**: por exemplo **`RuleSetNotFoundException`** → 404; erros de validação do request → 400.
+
+---
+
+### Resumo
+
+| Abstração | Função |
+|-----------|--------|
+| **`RuleDefinition`** | Linha do catálogo: `code`, `executor_key`, `params` (JSON), `message`. |
+| **`RuleSet` / `RuleSetItem`** | Pacote versionado por contexto (`flag` + `operation`) e **ordem** das regras. |
+| **`RuleExecutor`** | Algoritmo plugável; identificado por **`key()`** = **`executor_key`**. |
+| **`RuleExecutorRegistry`** | Mapa Spring `executor_key` → implementação. |
+| **`ExecutionContext`** | `payload` + `traceId` + cliente HTTP da bandeira. |
+| **`Violation`** | Uma falha atômica (`ruleCode` + `message`). |
+| **`ValidationService`** | Orquestra leitura do pacote e execução sequencial com acúmulo de violações. |
+
 ## Pré-requisitos
 
 - Java 21
