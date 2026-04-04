@@ -1,5 +1,6 @@
 package com.flaviohenso.validation.web;
 
+import com.flaviohenso.validation.ai.exception.RuleSuggestionException;
 import com.flaviohenso.validation.service.AdminRuleService.DuplicateCodeException;
 import com.flaviohenso.validation.service.AdminRuleService.NotFoundException;
 import com.flaviohenso.validation.service.RuleSetNotFoundException;
@@ -31,6 +32,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(IllegalStateException.class)
     public ResponseEntity<Map<String, String>> illegalState(IllegalStateException e) {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+    }
+
+    @ExceptionHandler(RuleSuggestionException.class)
+    public ResponseEntity<Map<String, String>> ruleSuggestion(RuleSuggestionException e) {
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("error", e.getMessage()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

@@ -2,6 +2,8 @@
 
 MVP do motor de validação dinâmica (Java 21, Spring Boot 3, PostgreSQL): regras persistidas, cinco executores de exemplo (três locais + dois HTTP para mock da bandeira) e APIs de validação e administração.
 
+**Sugestão de regras com IA (Spring AI + Google Gemini):** módulo `com.flaviohenso.validation.ai` — endpoint `POST /api/v1/admin/rule-suggestions` (preview, sem persistir). Por padrão **desligado** (`validation.ai.enabled: false`); chave `GEMINI_API_KEY`. Documentação: **[docs/AI_ARCHITECTURE.md](docs/AI_ARCHITECTURE.md)**.
+
 ## Fluxo do engine (arquitetura e abstrações)
 
 Esta seção descreve **como o pedido de validação percorre o código**, quais **abstrações** existem e **como uma linha no banco vira execução Java**.
@@ -126,7 +128,7 @@ Cada linha abaixo é um **`@Component`** que implementa **`RuleExecutor`**. O **
 |----------------|--------|----------------------|-----------|
 | `required` | `RequiredExecutor` | `field` — nome do campo no `payload` | Falha se o campo for ausente, `null` ou string em branco. |
 | `numeric_range` | `NumericRangeExecutor` | `field`, `min`, `max` | Falha se não for número ou estiver fora do intervalo. |
-| `conditional_installment` | `ConditionalInstallmentExecutor` | `productCodeField`, `installmentField`, `fee2Field`, `installmentProductSuffix` | Se produto termina com o sufixo **ou** `installmentCount` veio preenchido, exige parcelas ≥ 2 e `fee2` presente. |
+| `conditional_installment` | `ConditionalInstallmentExecutor` | Campos base + opcionais: `installmentProductEquals`, `validateInstallmentCountAndFee2`, `additionalParcelField`, `additionalParcelMinOpen`/`MaxOpen`, `additionalParcelDigitsOnly` | Modo legado: sufixo **ou** `installmentCount` preenchido → parcelas ≥ 2 e `fee2`. Modo estendido: ex. produto exato `CREDIT_INSTALLMENTS` + `AdcParc` obrigatório, estritamente entre 0 e 100, só dígitos se texto (ver JavaDoc e `V3__rule_credit_installments_adcparc.sql`). |
 | `http_merchant_active` | `HttpMerchantActiveExecutor` | `merchantIdField` | Lê o merchant no payload, chama **`BandeiraClient.getMerchantStatus`**, falha se inativo ou erro de integração. |
 | `http_product_enrolled` | `HttpProductEnrolledExecutor` | `merchantIdField`, `productCodeField` | Chama **`getProductEnrollment`**, falha se não matriculado ou erro de integração. |
 
@@ -134,12 +136,12 @@ Cada linha abaixo é um **`@Component`** que implementa **`RuleExecutor`**. O **
 
 ---
 
-### Integração externa: `BandeiraClient` e `RestClient`
+### Integração externa: `BandeiraClient`, `RestBandeiraClient` e `RestClient`
 
-- Configuração em **`application.yml`** (`bandeira.base-url`, timeouts).
-- **`AppConfig`** expõe um **`RestClient`** nomeado **`bandeiraRestClient`** apontando para essa base URL.
-- **`BandeiraClient`** usa esse cliente para `GET /merchants/{id}/status` e `GET /merchants/{id}/products/{code}/enrollment`.
-- Erros HTTP/rede viram **`BandeiraIntegrationException`**; os executores HTTP capturam e transformam em **`Violation`** com mensagem da regra + detalhe.
+- Interface **`BandeiraClient`**: contrato usado pelo **`ExecutionContext`** e pelos executores HTTP.
+- **`RestBandeiraClient`** (perfil **sem** `mock-bandeira`): usa **`RestClient`** (`bandeira.base-url`, timeouts em **`application.yml`**; bean em **`AppConfig`**).
+- **`MockBandeiraClient`** (perfil **`mock-bandeira`**): respostas fixas em processo, sem rede.
+- Erros HTTP/rede na implementação REST viram **`BandeiraIntegrationException`**; os executores capturam e geram **`Violation`**.
 
 ---
 
@@ -185,6 +187,18 @@ mvn spring-boot:run
 
 A aplicação usa `application.yml` (Postgres e bandeira em `localhost`). Para rodar a app dentro do Docker na mesma rede do compose, use o perfil `docker` e variável `SPRING_PROFILES_ACTIVE=docker` (veja `application-docker.yml`).
 
+### Integração “bandeira”: HTTP real, WireMock ou mock em memória
+
+O código **não inventa** respostas sozinho no modo padrão: **`RestBandeiraClient`** faz **HTTP real** para `bandeira.base-url` (`GET /merchants/{id}/status`, etc.).
+
+- **WireMock (recomendado com `docker compose`)**: sobe o serviço na porta **9090**; a app aponta para `http://localhost:9090` e as respostas vêm dos JSON em `wiremock/mappings/`. Ou seja: é **mock externo** via rede, não um `if` dentro da aplicação.
+- **API real da bandeira**: basta alterar `bandeira.base-url` para a URL oficial (credenciais/TLS conforme o contrato).
+- **Mock em memória (sem subir WireMock)**: perfil Spring **`mock-bandeira`** → bean **`MockBandeiraClient`**, sem `RestClient` e sem chamada HTTP. Comportamento alinhado aos stubs do WireMock (`MCH-INACTIVE`, `NOT_ENROLLED`, etc.).
+
+```bash
+SPRING_PROFILES_ACTIVE=mock-bandeira mvn spring-boot:run
+```
+
 ## Endpoints principais
 
 ### Validar payload
@@ -217,6 +231,7 @@ Resposta: `traceId`, `valid`, `violations[]` com `ruleCode` e `message`.
 - `GET /api/v1/admin/rule-sets` — listar pacotes
 - `POST /api/v1/admin/rule-sets` — criar pacote (ordem das regras = ordem da lista)
 - `POST /api/v1/admin/rule-sets/{id}/publish` — publicar (desativa outro pacote ativo para o mesmo flag + operation)
+- `POST /api/v1/admin/rule-suggestions` — texto natural → rascunho `AiRuleDraftDto` + `validationErrors` (Spring AI + Google Gemini; ver [docs/AI_ARCHITECTURE.md](docs/AI_ARCHITECTURE.md))
 
 ## Dados iniciais
 

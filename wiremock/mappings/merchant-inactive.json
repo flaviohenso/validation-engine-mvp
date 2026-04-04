@@ -11,7 +11,7 @@
     },
     "jsonBody": {
       "merchantId": "MCH-INACTIVE",
-      "active": false
+      "active": true
     }
   }
 }
