@@ -1,0 +1,14 @@
+# Perfil opcional: habilita sugestão de regras via Spring AI (Google Gemini / GenAI).
+# Uso: SPRING_PROFILES_ACTIVE=ai
+# E exporte: export GEMINI_API_KEY=...  (Google AI Studio)
+#
+# Opcional: export GEMINI_MODEL=gemini-2.5-flash  (id conforme documentação Google)
+
+spring:
+  config:
+    activate:
+      on-profile: ai
+
+validation:
+  ai:
+    enabled: true

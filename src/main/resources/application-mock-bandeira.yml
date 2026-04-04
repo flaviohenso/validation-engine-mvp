@@ -1,0 +1,9 @@
+# Perfil mock-bandeira: não sobe RestClient nem chama HTTP.
+# Use: SPRING_PROFILES_ACTIVE=mock-bandeira
+#
+# Implementação: MockBandeiraClient (mesmos casos especiais que wiremock/mappings).
+
+spring:
+  config:
+    activate:
+      on-profile: mock-bandeira

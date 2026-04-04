@@ -19,7 +19,21 @@
 
     <properties>
         <java.version>21</java.version>
+        <!-- 1.1.x: starter Google GenAI (Gemini); a linha 1.0.0 não publica google-genai no Central -->
+        <spring-ai.version>1.1.4</spring-ai.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -56,6 +70,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
+        </dependency>
+        <!-- Spring AI + Google GenAI (Gemini API) — ver docs/AI_ARCHITECTURE.md -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-google-genai</artifactId>
         </dependency>
     </dependencies>
 

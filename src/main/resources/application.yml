@@ -1,4 +1,10 @@
 spring:
+  # Carrega GEMINI_API_KEY de ficheiro .properties — o habitual é **ficheiro** `.env` na raiz do repo
+  # (não uma pasta `.env` com outro `.env` lá dentro; esse caminho é suportado só como compatibilidade).
+  config:
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:.env/.env[.properties]
   application:
     name: validation-engine-mvp
   datasource:
@@ -15,6 +21,25 @@ spring:
           time_zone: UTC
   flyway:
     enabled: true
+  # Spring AI — Google GenAI (Gemini Developer API com API key do AI Studio)
+  # https://ai.google.dev/gemini-api/docs
+  ai:
+    model:
+      chat: google-genai
+    google:
+      genai:
+        # GEMINI_API_KEY (comum) ou SPRING_AI_GOOGLE_GENAI_API_KEY (relaxed binding do Spring Boot)
+        api-key: ${GEMINI_API_KEY:${SPRING_AI_GOOGLE_GENAI_API_KEY:}}
+        chat:
+          options:
+            # Id exato no AI Studio / documentação Google (padrão: Gemini 2.5 Flash)
+            model: ${GEMINI_MODEL:gemini-2.5-flash}
+            response-mime-type: application/json
+
+# Liga o endpoint POST /api/v1/admin/rule-suggestions (chama a LLM quando true + ChatClient ok)
+validation:
+  ai:
+    enabled: false
 
 bandeira:
   base-url: http://localhost:9090
